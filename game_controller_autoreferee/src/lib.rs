@@ -213,7 +213,7 @@ pub struct Config {
 }
 
 /// This struct describes the pose of a player on the field.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PlayerPose {
     /// The x-coordinate of the player.
     pub x: f32,
@@ -221,9 +221,22 @@ pub struct PlayerPose {
     pub y: f32,
     /// The rotation of the player around the z-axis.
     pub theta: f32,
-    /// The approximate radius at ground level of the player when standing upright.
+    /// The radius of a circle around the position that contains the player at ground level. If
+    /// the player has no footprint, this is its shape and should approximate it when standing
+    /// upright. Otherwise, it must contain the footprint.
     pub radius: f32,
+    /// The footprint of the player, i.e. the polygons in which it currently touches the ground
+    /// (e.g. one per foot). It refines the checks of whether the player is inside an area it must
+    /// not be in (illegal positioning and the limit of players in the goal area): The circle is
+    /// checked first, and only if it is inside the area, the footprint decides. Without a
+    /// footprint (no polygons or only empty ones), the player is treated as the circle.
+    pub footprint: Vec<Polygon>,
 }
+
+/// This type aliases a polygon on the ground, given by the global coordinates of its vertices (in
+/// either orientation). It doesn't have to be convex and may also be a line segment or a single
+/// point.
+pub type Polygon = Vec<[f32; 2]>;
 
 /// This struct describes the physical state of the world as observed by the simulator.
 #[derive(Clone, Debug)]
@@ -602,26 +615,36 @@ impl Autoreferee {
 
     /// This function replaces the parts of the world that are not finite (which a simulator may
     /// report e.g. after a physics glitch) by their values from the last update. Players without
-    /// a valid pose in the last update are treated as absent.
-    fn sanitize(&mut self, world: &World) -> World {
+    /// a valid pose in the last update are treated as absent. Footprints that are not finite are
+    /// dropped, i.e. the player is treated as a circle.
+    fn sanitize(&self, world: &World) -> World {
         let mut world = world.clone();
         if !world.ball.iter().all(|value| value.is_finite()) {
             world.ball = self.ball;
         }
         for (side, player) in all_players() {
             let i = index(player);
-            if world.players[side][i].is_some_and(|pose| {
-                ![pose.x, pose.y, pose.theta, pose.radius]
-                    .iter()
-                    .all(|value| value.is_finite())
-            }) {
+            let Some(pose) = &mut world.players[side][i] else {
+                continue;
+            };
+            if ![pose.x, pose.y, pose.theta, pose.radius]
+                .iter()
+                .all(|value| value.is_finite())
+            {
                 world.players[side][i] = self
                     .last_world
                     .as_ref()
-                    .and_then(|last| last.players[side][i]);
+                    .and_then(|last| last.players[side][i].clone());
+            } else if !pose
+                .footprint
+                .iter()
+                .flatten()
+                .flatten()
+                .all(|value| value.is_finite())
+            {
+                pose.footprint.clear();
             }
         }
-        self.last_world = Some(world.clone());
         world
     }
 
@@ -630,7 +653,8 @@ impl Autoreferee {
     pub fn update(&mut self, gc: &mut GameController, world: &World) -> Vec<Command> {
         let mut commands = vec![];
         let features = self.config.features;
-        let world = &self.sanitize(world);
+        let sanitized = self.sanitize(world);
+        let world = &sanitized;
         self.advance_clock(gc);
 
         // Observe changes that happened since the last update (e.g. by the user or timers). This
@@ -716,6 +740,7 @@ impl Autoreferee {
         // Placements that were requested in this update are commanded right away.
         self.place_ball(gc, world, &mut commands);
         self.place_for_walk_in(gc, world, &mut commands);
+        self.last_world = Some(sanitized);
         commands
     }
 
@@ -1051,7 +1076,7 @@ impl Autoreferee {
         player: PlayerNumber,
         commands: &mut Vec<Command>,
     ) {
-        let Some(pose) = world.players[side][index(player)] else {
+        let Some(pose) = &world.players[side][index(player)] else {
             return;
         };
         let field = &self.config.field;
@@ -1066,7 +1091,7 @@ impl Autoreferee {
         let occupied: Vec<(f32, f32)> = all_players()
             .filter(|&other| other != (side, player))
             .filter_map(|(s, p)| {
-                let pose = world.players[s][index(p)]?;
+                let pose = world.players[s][index(p)].as_ref()?;
                 Some(self.penalty_pose[s][index(p)].map_or((pose.x, pose.y), |[x, y, _]| (x, y)))
             })
             .chain(commands.iter().filter_map(|command| match command {
@@ -1118,7 +1143,7 @@ impl Autoreferee {
         for (side, player) in all_players() {
             let (Some([x, y, theta]), Some(pose)) = (
                 self.penalty_pose[side][index(player)],
-                world.players[side][index(player)],
+                &world.players[side][index(player)],
             ) else {
                 continue;
             };
@@ -1149,7 +1174,8 @@ impl Autoreferee {
         player: PlayerNumber,
         commands: &mut Vec<Command>,
     ) {
-        let (Some(kicking_side), Some(_)) = (game.kicking_side, world.players[side][index(player)])
+        let (Some(kicking_side), Some(_)) =
+            (game.kicking_side, &world.players[side][index(player)])
         else {
             return;
         };
@@ -1183,13 +1209,13 @@ impl Autoreferee {
         let Some(goalkeeper) = game.teams[side].goalkeeper else {
             return;
         };
-        let Some(pose) = world.players[side][index(goalkeeper)] else {
+        let Some(pose) = &world.players[side][index(goalkeeper)] else {
             return;
         };
         let field = &self.config.field;
         let sign = side_to_sign(side, game.sides);
         if game.teams[side][goalkeeper].penalty != Penalty::NoPenalty
-            || rules::is_on_own_goal_line(sign * pose.x, &pose, field)
+            || rules::is_on_own_goal_line(sign * pose.x, pose, field)
         {
             return;
         }
@@ -1340,13 +1366,13 @@ impl Autoreferee {
         }) else {
             return;
         };
-        let Some(pose) = world.players[defending_side][index(goalkeeper)] else {
+        let Some(pose) = &world.players[defending_side][index(goalkeeper)] else {
             return;
         };
         if game.teams[defending_side][goalkeeper].penalty == Penalty::NoPenalty
             && !rules::is_on_own_goal_line(
                 side_to_sign(defending_side, game.sides) * pose.x,
-                &pose,
+                pose,
                 &self.config.field,
             )
         {
@@ -1366,6 +1392,7 @@ impl Autoreferee {
             self.motion_reference = Some(EnumMap::from_fn(|side| {
                 std::array::from_fn(|i| {
                     world.players[side][i]
+                        .clone()
                         .filter(|_| game.teams[side].players[i].penalty == Penalty::NoPenalty)
                 })
             }));
@@ -1386,8 +1413,8 @@ impl Autoreferee {
         let moved: Vec<(Side, PlayerNumber)> = all_players()
             .filter(|&(side, player)| {
                 let (Some(reference_pose), Some(pose)) = (
-                    reference[side][index(player)],
-                    world.players[side][index(player)],
+                    &reference[side][index(player)],
+                    &world.players[side][index(player)],
                 ) else {
                     return false;
                 };
@@ -1433,7 +1460,7 @@ impl Autoreferee {
         let distances: Vec<((Side, PlayerNumber), f32)> = all_players()
             .filter(|&(side, player)| game.teams[side][player].penalty == Penalty::NoPenalty)
             .filter_map(|(side, player)| {
-                world.players[side][index(player)].map(|pose| {
+                world.players[side][index(player)].as_ref().map(|pose| {
                     (
                         (side, player),
                         (pose.x - ball_x).hypot(pose.y - ball_y) - pose.radius,
@@ -1514,7 +1541,7 @@ impl Autoreferee {
             let in_contact = self.last_contact_time[side][index(player)]
                 .is_some_and(|time| now <= time + Self::TOUCH_DEBOUNCE);
             let since = &mut self.ball_stuck_since[side][index(player)];
-            let Some(pose) = world.players[side][index(player)].filter(|pose| {
+            let Some(pose) = world.players[side][index(player)].as_ref().filter(|pose| {
                 playing && in_contact && (pose.x - ball_x).hypot(pose.y - ball_y) < pose.radius
             }) else {
                 *since = None;
@@ -1553,20 +1580,20 @@ impl Autoreferee {
         for (side, player) in all_players() {
             let last = &mut self.last_poses[side][index(player)];
             let moved_at = &mut self.player_moved_at[side][index(player)];
-            match (world.players[side][index(player)], *last) {
+            match (&world.players[side][index(player)], &*last) {
                 (Some(pose), Some(last_pose)) => {
                     if (pose.x - last_pose.x).hypot(pose.y - last_pose.y) > Self::MOVEMENT_DISTANCE
                         || rules::normalize_angle(pose.theta - last_pose.theta).abs()
                             > Self::MOVEMENT_ANGLE
                     {
-                        *last = Some(pose);
+                        *last = Some(pose.clone());
                         *moved_at = Some(gc_now);
                         self.time_when_player_moved = Some(now);
                     }
                 }
                 (pose, _) => {
-                    *last = pose;
-                    *moved_at = pose.map(|_| gc_now);
+                    *moved_at = pose.as_ref().map(|_| gc_now);
+                    *last = pose.clone();
                 }
             }
         }
@@ -1580,16 +1607,16 @@ impl Autoreferee {
         for (side, player) in all_players() {
             let returning = &mut self.returning[side][index(player)];
             let allowance = &mut self.return_allowance[side][index(player)];
-            let pose = world.players[side][index(player)];
+            let pose = world.players[side][index(player)].as_ref();
             if game.teams[side][player].penalty != Penalty::NoPenalty {
                 *returning = true;
                 *allowance = None;
-            } else if pose.is_some_and(|pose| !rules::is_outside_field(&pose, &self.config.field)) {
+            } else if pose.is_some_and(|pose| !rules::is_outside_field(pose, &self.config.field)) {
                 *returning = false;
                 *allowance = None;
             } else if *returning && allowance.is_none() {
                 *allowance =
-                    pose.map(|pose| rules::carpet_excess(&pose, &self.config.field).max(0.0));
+                    pose.map(|pose| rules::carpet_excess(pose, &self.config.field).max(0.0));
             }
         }
     }
@@ -1625,7 +1652,7 @@ impl Autoreferee {
         self.in_goal_area = EnumMap::from_fn(|side| {
             std::array::from_fn(|i| {
                 game.teams[side].players[i].penalty == Penalty::NoPenalty
-                    && margins[side][i].is_some_and(|m| m.own_goal_area >= 0.0)
+                    && margins[side][i].is_some_and(|m| m.own_goal_area.is_some())
             })
         });
 
@@ -1676,7 +1703,8 @@ impl Autoreferee {
             && game.teams[side][player].penalty == Penalty::NoPenalty
             && !self.returning[side][index(player)]
             && world.players[side][index(player)]
-                .is_some_and(|pose| rules::is_outside_field(&pose, &self.config.field))
+                .as_ref()
+                .is_some_and(|pose| rules::is_outside_field(pose, &self.config.field))
         {
             return true;
         }

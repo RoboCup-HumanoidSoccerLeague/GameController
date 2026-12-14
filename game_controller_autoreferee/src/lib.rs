@@ -1685,6 +1685,24 @@ impl Autoreferee {
         if self.set_play.ball_free_at.is_some() {
             return false;
         }
+        // Once the kick has been taken, the avoidance region stays where the ball was kicked from
+        // (until the ball is free) instead of travelling with the ball towards the defenders.
+        let kicked_world = self
+            .restart
+            .as_ref()
+            .filter(|restart| {
+                restart.kicker.is_some()
+                    && restart.set_play == game.set_play
+                    && game.kicking_side == Some(restart.side)
+            })
+            .map(|restart| {
+                let [x, y] = restart.kick_position;
+                World {
+                    ball: [x, y, world.ball[2]],
+                    ..world.clone()
+                }
+            });
+        let world = kicked_world.as_ref().unwrap_or(world);
         let result =
             rules::is_illegally_positioned(game, world, &self.config.field, margins, side, player);
         match result {

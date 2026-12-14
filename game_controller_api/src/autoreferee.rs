@@ -9,7 +9,9 @@ use std::{ffi::c_void, ptr::null_mut, time::Duration};
 
 use enum_map::{Enum, EnumMap};
 
-use game_controller_autoreferee::{Command, Config, Features, FieldDimensions, PlayerPose, World};
+use game_controller_autoreferee::{
+    Command, Config, Features, FieldDimensions, PlayerPose, Polygon, World,
+};
 use game_controller_core::{types::Side, GameController};
 
 use crate::{
@@ -73,8 +75,54 @@ pub struct AutorefereePlayer {
     pub y: f32,
     /// The rotation of the player around the z-axis.
     pub theta: f32,
-    /// The approximate radius at ground level of the player when standing upright.
+    /// The radius of a circle around the position that contains the player at ground level. If
+    /// the player has no footprint, this is its shape and should approximate it when standing
+    /// upright. Otherwise, it must contain the footprint.
     pub radius: f32,
+    /// The footprint of the player, i.e. the polygons in which it currently touches the ground
+    /// (e.g. one per foot). It refines the checks of whether the player is inside an area it must
+    /// not be in: The circle is checked first, and only if it is inside the area, the footprint
+    /// decides. May be `NULL` if `num_footprint_polygons` is 0, in which case the player is
+    /// treated as the circle.
+    pub footprint: *const AutorefereePolygon,
+    /// The number of polygons in `footprint`.
+    pub num_footprint_polygons: usize,
+}
+
+/// This struct describes a polygon on the ground. It doesn't have to be convex and may also be a
+/// line segment or a single point.
+#[repr(C)]
+pub struct AutorefereePolygon {
+    /// The global coordinates (x, y) of the vertices (in either orientation). May be `NULL` if
+    /// `num_points` is 0.
+    pub points: *const [f32; 2],
+    /// The number of vertices in `points`.
+    pub num_points: usize,
+}
+
+impl AutorefereePlayer {
+    /// This function copies the footprint of the player.
+    ///
+    /// # Safety
+    ///
+    /// `footprint` must point to `num_footprint_polygons` polygons (unless that is 0), each of
+    /// which must point to `num_points` points (unless that is 0).
+    unsafe fn footprint(&self) -> Vec<Polygon> {
+        if self.footprint.is_null() || self.num_footprint_polygons == 0 {
+            return vec![];
+        }
+        unsafe { std::slice::from_raw_parts(self.footprint, self.num_footprint_polygons) }
+            .iter()
+            .map(|polygon| {
+                if polygon.points.is_null() || polygon.num_points == 0 {
+                    vec![]
+                } else {
+                    unsafe { std::slice::from_raw_parts(polygon.points, polygon.num_points) }
+                        .to_vec()
+                }
+            })
+            .collect()
+    }
 }
 
 /// This struct describes the state of the world as observed by the simulator.
@@ -178,8 +226,14 @@ pub extern "C" fn gc_autoreferee_walk_in_placement_pending(
 /// It may apply actions to the GameController. The callbacks from the configuration are called
 /// for the resulting commands before this function returns. It should be called after
 /// [crate::gc_seek] in each simulation step.
+///
+/// # Safety
+///
+/// The footprint of each player that is present in `world` must point to
+/// `num_footprint_polygons` polygons (unless that is 0), each of which must point to `num_points`
+/// points (unless that is 0). They are only read during the call.
 #[no_mangle]
-pub extern "C" fn gc_autoreferee_update(
+pub unsafe extern "C" fn gc_autoreferee_update(
     autoreferee: Option<&mut Autoreferee>,
     game_controller: Option<&mut GameController>,
     world: Option<&AutorefereeWorld>,
@@ -200,6 +254,7 @@ pub extern "C" fn gc_autoreferee_update(
                     y: player.y,
                     theta: player.theta,
                     radius: player.radius,
+                    footprint: unsafe { player.footprint() },
                 })
             })
         }),

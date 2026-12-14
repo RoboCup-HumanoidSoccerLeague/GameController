@@ -111,26 +111,36 @@ pub struct PlayerPose {
     y: f32,
     /// The rotation of the player around the z-axis.
     theta: f32,
-    /// The approximate radius at ground level of the player when standing upright.
+    /// The radius of a circle around the position that contains the player at ground level. If
+    /// the player has no footprint, this is its shape and should approximate it when standing
+    /// upright. Otherwise, it must contain the footprint.
     radius: f32,
+    /// The footprint of the player, i.e. the polygons in which it currently touches the ground
+    /// (e.g. one per foot), each a list of the global coordinates (x, y) of its vertices. It
+    /// refines the checks of whether the player is inside an area it must not be in: The circle
+    /// is checked first, and only if it is inside the area, the footprint decides. If it is
+    /// empty, the player is treated as the circle.
+    footprint: Vec<Vec<[f32; 2]>>,
 }
 
 #[pymethods]
 impl PlayerPose {
     #[new]
-    fn new(x: f32, y: f32, theta: f32, radius: f32) -> Self {
+    #[pyo3(signature = (x, y, theta, radius, footprint = vec![]))]
+    fn new(x: f32, y: f32, theta: f32, radius: f32, footprint: Vec<Vec<[f32; 2]>>) -> Self {
         Self {
             x,
             y,
             theta,
             radius,
+            footprint,
         }
     }
 
     fn __repr__(&self) -> String {
         format!(
-            "PlayerPose(x={}, y={}, theta={}, radius={})",
-            self.x, self.y, self.theta, self.radius
+            "PlayerPose(x={}, y={}, theta={}, radius={}, footprint={:?})",
+            self.x, self.y, self.theta, self.radius, self.footprint
         )
     }
 }
@@ -224,6 +234,7 @@ impl From<&PlayerPose> for CorePlayerPose {
             y: value.y,
             theta: value.theta,
             radius: value.radius,
+            footprint: value.footprint.clone(),
         }
     }
 }

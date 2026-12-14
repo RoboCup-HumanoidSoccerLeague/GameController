@@ -27,17 +27,95 @@ pub fn normalize_angle(angle: f32) -> f32 {
     (angle + PI).rem_euclid(2.0 * PI) - PI
 }
 
+impl PlayerPose {
+    /// This function returns how far the player reaches beyond the line `sign * x = line` (with
+    /// `sign` being 1 or -1), or [None] if it is completely on the other side.
+    pub fn depth_beyond_x(&self, sign: f32, line: f32) -> Option<f32> {
+        self.depth_beyond(|[x, _]| sign * x, line)
+    }
+
+    /// This function returns how far the player reaches beyond the line `sign * y = line` (with
+    /// `sign` being 1 or -1), or [None] if it is completely on the other side.
+    pub fn depth_beyond_y(&self, sign: f32, line: f32) -> Option<f32> {
+        self.depth_beyond(|[_, y]| sign * y, line)
+    }
+
+    /// This function returns how far the player reaches beyond a line, given by a function that
+    /// maps a point to its coordinate perpendicular to the line and that coordinate of the line.
+    fn depth_beyond(&self, coordinate: impl Fn([f32; 2]) -> f32, line: f32) -> Option<f32> {
+        self.depth(coordinate([self.x, self.y]) + self.radius - line, || {
+            self.footprint
+                .iter()
+                .flatten()
+                .map(|&vertex| coordinate(vertex) - line)
+                .reduce(f32::max)
+        })
+    }
+
+    /// This function returns how far the player is inside a circle, i.e. the distance from the
+    /// closest point where it would be completely outside, or [None] if it is completely outside.
+    pub fn depth_in_circle(&self, [x, y]: [f32; 2], radius: f32) -> Option<f32> {
+        self.depth(
+            radius + self.radius - (self.x - x).hypot(self.y - y),
+            || {
+                self.footprint
+                    .iter()
+                    .filter(|polygon| !polygon.is_empty())
+                    .map(|polygon| radius - distance_to_polygon(polygon, [x, y]))
+                    .reduce(f32::max)
+            },
+        )
+    }
+
+    /// This function checks an area in two phases: The broad phase uses the depth of the bounding
+    /// circle of the player inside the area. Only if that is inside, the narrow phase computes
+    /// the depth of the footprint, which is [None] if the player doesn't have one, in which case
+    /// the bounding circle decides.
+    fn depth(&self, broad: f32, narrow: impl FnOnce() -> Option<f32>) -> Option<f32> {
+        (broad > 0.0)
+            .then(|| narrow().unwrap_or(broad))
+            .filter(|&depth| depth > 0.0)
+    }
+}
+
+/// This function returns the distance between a point and a polygon (zero if the point is inside).
+/// The polygon doesn't have to be convex and may degenerate to a line segment or a point.
+fn distance_to_polygon(polygon: &[[f32; 2]], [x, y]: [f32; 2]) -> f32 {
+    let mut inside = false;
+    let mut distance = f32::INFINITY;
+    // Each vertex is paired with its successor (the first one follows the last).
+    for (&[ax, ay], &[bx, by]) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+        let (ex, ey) = (bx - ax, by - ay);
+        let squared_length = ex * ex + ey * ey;
+        let t = if squared_length > 0.0 {
+            (((x - ax) * ex + (y - ay) * ey) / squared_length).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        distance = distance.min((x - ax - t * ex).hypot(y - ay - t * ey));
+        // A ray from the point in positive x-direction crosses this edge.
+        if (ay > y) != (by > y) && x < ax + (y - ay) / ey * ex {
+            inside = !inside;
+        }
+    }
+    if inside {
+        0.0
+    } else {
+        distance
+    }
+}
+
 /// This struct describes how far a player is inside certain areas. A value is the distance from
-/// the closest point where the player would be completely outside the area. Negative values mean
-/// that the player is (completely) outside.
+/// the closest point where the player would be completely outside the area, or [None] if the
+/// player is completely outside.
 #[derive(Clone, Copy, Debug)]
 pub struct Margins {
     /// The margin with respect to the own goal area.
-    pub own_goal_area: f32,
+    pub own_goal_area: Option<f32>,
     /// The margin with respect to the own penalty area.
-    pub own_penalty_area: f32,
+    pub own_penalty_area: Option<f32>,
     /// The margin with respect to the opponent penalty area.
-    pub opponent_penalty_area: f32,
+    pub opponent_penalty_area: Option<f32>,
 }
 
 /// This function computes the margins of all players that are present.
@@ -48,23 +126,34 @@ pub fn compute_margins(
 ) -> EnumMap<Side, [Option<Margins>; NUM_PLAYERS]> {
     EnumMap::from_fn(|side| {
         let sign = side_to_sign(side, game.sides);
-        world.players[side].map(|pose| {
-            pose.map(|pose| {
-                let team_x = sign * pose.x;
-                let r = pose.radius;
-                let y_goal_area = (field.goal_area_width * 0.5 + r - pose.y)
-                    .min(field.goal_area_width * 0.5 + r + pose.y);
-                let y_penalty_area = (field.penalty_area_width * 0.5 + r - pose.y)
-                    .min(field.penalty_area_width * 0.5 + r + pose.y);
-                let x_own_goal_area = (-field.length * 0.5 + field.goal_area_length + r) - team_x;
-                let x_own_penalty_area =
-                    (-field.length * 0.5 + field.penalty_area_length + r) - team_x;
-                let x_opponent_penalty_area =
-                    team_x - (field.length * 0.5 - field.penalty_area_length - r);
+        world.players[side].each_ref().map(|pose| {
+            pose.as_ref().map(|pose| {
+                // A player is only inside an area if it is beyond all of its lines, and the
+                // closest way out is across the line that it is the least beyond.
+                let shallowest = |a: Option<f32>, b: Option<f32>| Some(a?.min(b?));
+                let within_width = |width: f32| {
+                    shallowest(
+                        pose.depth_beyond_y(1.0, -width * 0.5),
+                        pose.depth_beyond_y(-1.0, -width * 0.5),
+                    )
+                };
+                // The own goal line is at negative x in the coordinate system of the team.
+                let beyond_own =
+                    |length: f32| pose.depth_beyond_x(-sign, field.length * 0.5 - length);
+                let beyond_opponent =
+                    |length: f32| pose.depth_beyond_x(sign, field.length * 0.5 - length);
+                let y_goal_area = within_width(field.goal_area_width);
+                let y_penalty_area = within_width(field.penalty_area_width);
                 Margins {
-                    own_goal_area: y_goal_area.min(x_own_goal_area),
-                    own_penalty_area: y_penalty_area.min(x_own_penalty_area),
-                    opponent_penalty_area: y_penalty_area.min(x_opponent_penalty_area),
+                    own_goal_area: shallowest(y_goal_area, beyond_own(field.goal_area_length)),
+                    own_penalty_area: shallowest(
+                        y_penalty_area,
+                        beyond_own(field.penalty_area_length),
+                    ),
+                    opponent_penalty_area: shallowest(
+                        y_penalty_area,
+                        beyond_opponent(field.penalty_area_length),
+                    ),
                 }
             })
         })
@@ -84,23 +173,28 @@ pub fn determine_kicking_player(
     PlayerNumber::all()
         .filter(|&player| game.teams[side][player].penalty == Penalty::NoPenalty)
         .filter_map(|player| {
-            let pose = world.players[side][index(player)]?;
+            let pose = world.players[side][index(player)].as_ref()?;
             let margins = margins[side][index(player)]?;
-            let team_x = sign * pose.x;
             match game.set_play {
                 SetPlay::KickOff => {
+                    let mark = [0.0, 0.0];
                     let distance = pose.x.hypot(pose.y);
-                    (team_x > -(field.line_width * 0.5 + pose.radius)
-                        && distance < field.center_circle_radius + pose.radius
-                        && distance >= field.mark_radius + pose.radius)
-                        .then_some((player, distance))
+                    (pose.depth_beyond_x(sign, -field.line_width * 0.5).is_some()
+                        && pose
+                            .depth_in_circle(mark, field.center_circle_radius)
+                            .is_some()
+                        && pose.depth_in_circle(mark, field.mark_radius).is_none())
+                    .then_some((player, distance))
                 }
                 SetPlay::PenaltyKick => {
-                    let distance = (team_x - field.penalty_mark_x()).hypot(pose.y);
-                    ((margins.opponent_penalty_area > 0.0
-                        || distance < field.center_circle_radius + pose.radius)
-                        && distance >= field.mark_radius + pose.radius)
-                        .then_some((player, distance))
+                    let mark = [sign * field.penalty_mark_x(), 0.0];
+                    let distance = (pose.x - mark[0]).hypot(pose.y);
+                    ((margins.opponent_penalty_area.is_some()
+                        || pose
+                            .depth_in_circle(mark, field.center_circle_radius)
+                            .is_some())
+                        && pose.depth_in_circle(mark, field.mark_radius).is_none())
+                    .then_some((player, distance))
                 }
                 _ => None,
             }
@@ -202,11 +296,10 @@ pub fn is_leaving_the_field(
     player: PlayerNumber,
     allowance: f32,
 ) -> bool {
-    let Some(pose) = world.players[side][index(player)] else {
+    let Some(pose) = &world.players[side][index(player)] else {
         return false;
     };
-    game.teams[side][player].penalty == Penalty::NoPenalty
-        && carpet_excess(&pose, field) > allowance
+    game.teams[side][player].penalty == Penalty::NoPenalty && carpet_excess(pose, field) > allowance
 }
 
 /// This function checks whether a player is on its own goal line between the goal posts.
@@ -268,13 +361,13 @@ pub fn avoidance_depth(
         return None;
     }
     let (Some(pose), Some(m)) = (
-        world.players[side][index(player)],
+        &world.players[side][index(player)],
         margins[side][index(player)],
     ) else {
         return None;
     };
     let sign = side_to_sign(side, game.sides);
-    if is_on_own_goal_line(sign * pose.x, &pose, field) {
+    if is_on_own_goal_line(sign * pose.x, pose, field) {
         return None;
     }
     let [ball_x, ball_y, _] = world.ball;
@@ -289,30 +382,23 @@ pub fn avoidance_depth(
         .penalty_area_length
         .min(field.penalty_area_width * 0.5)
         + pose.radius;
-    let circle =
-        field.center_circle_radius + pose.radius - (pose.x - ball_x).hypot(pose.y - ball_y);
     [
-        (circle, field.center_circle_radius),
         (
-            if game.set_play == SetPlay::GoalKick {
-                m.opponent_penalty_area
-            } else {
-                0.0
-            },
+            pose.depth_in_circle([ball_x, ball_y], field.center_circle_radius),
+            field.center_circle_radius,
+        ),
+        (
+            m.opponent_penalty_area
+                .filter(|_| game.set_play == SetPlay::GoalKick),
             penalty_area_depth,
         ),
         (
-            if ball_in_own_penalty_area {
-                m.own_penalty_area
-            } else {
-                0.0
-            },
+            m.own_penalty_area.filter(|_| ball_in_own_penalty_area),
             penalty_area_depth,
         ),
     ]
     .into_iter()
-    .filter(|&(depth, _)| depth > 0.0)
-    .map(|(depth, maximum)| depth / maximum)
+    .filter_map(|(depth, maximum)| Some(depth? / maximum))
     .reduce(f32::max)
 }
 
@@ -329,11 +415,7 @@ pub fn goal_area_excess(
 ) -> Vec<PlayerNumber> {
     let mut inside: Vec<(PlayerNumber, f32)> = PlayerNumber::all()
         .filter(|&player| game.teams[side][player].penalty == Penalty::NoPenalty)
-        .filter_map(|player| {
-            margins[side][index(player)]
-                .filter(|m| m.own_goal_area >= 0.0)
-                .map(|m| (player, m.own_goal_area))
-        })
+        .filter_map(|player| Some((player, margins[side][index(player)]?.own_goal_area?)))
         .collect();
     let excess = inside.len().saturating_sub(MAX_PLAYERS_IN_GOAL_AREA);
     inside.sort_by(|(player1, margin1), (player2, margin2)| {
@@ -386,22 +468,26 @@ pub fn is_illegally_positioned(
         return Legal;
     }
     let (Some(pose), Some(m)) = (
-        world.players[side][index(player)],
+        &world.players[side][index(player)],
         margins[side][index(player)],
     ) else {
         return Legal;
     };
-    let r = pose.radius;
-    let team_x = side_to_sign(side, game.sides) * pose.x;
+    let sign = side_to_sign(side, game.sides);
+    let team_x = sign * pose.x;
 
     let is_kicking_team = game.kicking_side == Some(side);
     match game.set_play {
         SetPlay::KickOff => {
-            let in_opponent_half = team_x > -(field.line_width * 0.5 + r);
-            let distance_to_center = pose.x.hypot(pose.y);
-            let in_center_circle = distance_to_center < field.center_circle_radius + r;
+            let in_opponent_half = pose.depth_beyond_x(sign, -field.line_width * 0.5).is_some();
+            let in_center_circle = pose
+                .depth_in_circle([0.0, 0.0], field.center_circle_radius)
+                .is_some();
+            let on_center_mark = pose
+                .depth_in_circle([0.0, 0.0], field.mark_radius)
+                .is_some();
             if is_kicking_team {
-                if game.state == State::Set && distance_to_center < field.mark_radius + r {
+                if game.state == State::Set && on_center_mark {
                     Illegal
                 } else if !in_opponent_half {
                     Legal
@@ -419,14 +505,17 @@ pub fn is_illegally_positioned(
         SetPlay::PenaltyKick => {
             if is_kicking_team {
                 let mark_x = field.penalty_mark_x();
-                let distance_to_mark = (team_x - mark_x).hypot(pose.y);
+                let mark = [sign * mark_x, 0.0];
                 // No player may stand on the mark in Set or be beyond it.
-                if (game.state == State::Set && distance_to_mark < field.mark_radius + r)
+                if (game.state == State::Set
+                    && pose.depth_in_circle(mark, field.mark_radius).is_some())
                     || team_x > mark_x
                 {
                     Illegal
-                } else if m.opponent_penalty_area > 0.0
-                    || distance_to_mark < field.center_circle_radius + r
+                } else if m.opponent_penalty_area.is_some()
+                    || pose
+                        .depth_in_circle(mark, field.center_circle_radius)
+                        .is_some()
                 {
                     IllegalUnlessKicker
                 } else {
@@ -438,10 +527,11 @@ pub fn is_illegally_positioned(
                 Legal
             } else {
                 let own_mark_x = -field.penalty_mark_x();
-                let distance_to_own_mark = (team_x - own_mark_x).hypot(pose.y);
-                if m.own_penalty_area > 0.0
+                if m.own_penalty_area.is_some()
                     || team_x < own_mark_x
-                    || distance_to_own_mark < field.center_circle_radius + r
+                    || pose
+                        .depth_in_circle([sign * own_mark_x, 0.0], field.center_circle_radius)
+                        .is_some()
                 {
                     Illegal
                 } else {
@@ -456,5 +546,125 @@ pub fn is_illegally_positioned(
         | SetPlay::CornerKick => avoidance_depth(game, world, field, margins, side, player)
             .map_or(Legal, InAvoidanceRegion),
         SetPlay::NoSetPlay => Legal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Polygon;
+
+    use super::*;
+
+    /// This function creates an axis-aligned rectangle.
+    fn rectangle(x: f32, y: f32, length: f32, width: f32) -> Polygon {
+        let (l, w) = (length * 0.5, width * 0.5);
+        vec![
+            [x - l, y - w],
+            [x + l, y - w],
+            [x + l, y + w],
+            [x - l, y + w],
+        ]
+    }
+
+    /// This function creates a player at (1, 0) with a radius of 0.25 m.
+    fn pose(footprint: Vec<Polygon>) -> PlayerPose {
+        PlayerPose {
+            x: 1.0,
+            y: 0.0,
+            theta: 0.0,
+            radius: 0.25,
+            footprint,
+        }
+    }
+
+    /// These are two feet (0.2 m x 0.1 m) next to each other around the pose.
+    fn feet() -> Vec<Polygon> {
+        vec![
+            rectangle(1.0, 0.1, 0.2, 0.1),
+            rectangle(1.0, -0.1, 0.2, 0.1),
+        ]
+    }
+
+    /// This function checks that two values are equal up to rounding errors.
+    fn assert_close(actual: Option<f32>, expected: f32) {
+        assert!(
+            actual.is_some_and(|actual| (actual - expected).abs() < 1e-5),
+            "{actual:?} != {expected}"
+        );
+    }
+
+    #[test]
+    fn pose_without_footprint_is_a_circle() {
+        // Empty polygons are not a footprint either.
+        for pose in [pose(vec![]), pose(vec![vec![], vec![]])] {
+            assert_close(pose.depth_in_circle([0.0, 0.0], 0.85), 0.1);
+            assert_eq!(pose.depth_in_circle([0.0, 0.0], 0.75), None);
+            assert_eq!(pose.depth_in_circle([0.0, 0.0], 0.5), None);
+            assert_close(pose.depth_beyond_x(-1.0, -0.8), 0.05);
+            assert_eq!(pose.depth_beyond_x(1.0, 1.5), None);
+            assert_close(pose.depth_beyond_y(1.0, 0.0), 0.25);
+            assert_eq!(pose.depth_beyond_y(-1.0, 0.3), None);
+        }
+    }
+
+    #[test]
+    fn footprint_decides_inside_bounding_circle() {
+        let pose = pose(feet());
+        // The bounding circle is 0.1 m inside, but the closest points of the feet (the corners at
+        // (0.9, +-0.05)) are still outside.
+        assert_eq!(pose.depth_in_circle([0.0, 0.0], 0.85), None);
+        assert_close(
+            pose.depth_in_circle([0.0, 0.0], 0.95),
+            0.95 - 0.9f32.hypot(0.05),
+        );
+        // A circle between the feet doesn't touch them, one below a foot does.
+        assert_eq!(pose.depth_in_circle([1.0, 0.0], 0.03), None);
+        assert_close(pose.depth_in_circle([1.05, 0.1], 0.03), 0.03);
+        // The feet reach to x = 0.9 m and y = +-0.15 m.
+        assert_eq!(pose.depth_beyond_x(-1.0, -0.8), None);
+        assert_close(pose.depth_beyond_x(-1.0, -1.0), 0.1);
+        assert_close(pose.depth_beyond_y(1.0, 0.0), 0.15);
+        assert_eq!(pose.depth_beyond_y(-1.0, 0.2), None);
+    }
+
+    #[test]
+    fn broad_phase_rejects_before_footprint() {
+        // This footprint is not within the bounding circle, so it is never looked at as long as
+        // the bounding circle is outside.
+        let pose = pose(vec![rectangle(0.0, 0.0, 0.2, 0.2)]);
+        assert_eq!(pose.depth_in_circle([0.0, 0.0], 0.5), None);
+        assert_eq!(pose.depth_beyond_x(-1.0, -0.5), None);
+    }
+
+    #[test]
+    fn degenerate_polygons() {
+        assert_eq!(distance_to_polygon(&[[1.0, 1.0]], [1.0, 3.0]), 2.0);
+        assert_eq!(
+            distance_to_polygon(&[[0.0, 1.0], [2.0, 1.0]], [1.0, 3.0]),
+            2.0
+        );
+        assert_eq!(
+            distance_to_polygon(&[[0.0, 1.0], [2.0, 1.0]], [3.0, 1.0]),
+            1.0
+        );
+        assert_eq!(
+            distance_to_polygon(&[[0.0, 1.0], [0.0, 1.0]], [0.0, 0.0]),
+            1.0
+        );
+    }
+
+    #[test]
+    fn concave_polygon() {
+        // An L-shape: the notch is outside.
+        let polygon = [
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [2.0, 1.0],
+            [1.0, 1.0],
+            [1.0, 2.0],
+            [0.0, 2.0],
+        ];
+        assert_eq!(distance_to_polygon(&polygon, [0.5, 1.5]), 0.0);
+        assert_eq!(distance_to_polygon(&polygon, [1.5, 1.5]), 0.5);
     }
 }
